@@ -10,6 +10,13 @@ interface IRVersion {
   type: string;
 }
 
+interface IRtoolsVersion {
+  version: string;
+  url: string;
+  first: string;
+  last: string;
+}
+
 interface IRRefURL {
   URL: string;
 }
@@ -279,29 +286,73 @@ async function acquireFortranMacOSOld(): Promise<string> {
 async function acquireUtilsMacOS() {
   // qpdf is needed by `--as-cran`
   // https://github.com/r-lib/actions/issues/948
+  const input = (core.getInput("install-macos-utils") || "auto").toLowerCase();
+  if (input === "false") {
+    core.info("Skipping macOS utils, `install-macos-utils` is false.");
+    return;
+  }
+  if (input !== "auto" && input !== "true") {
+    throw `Invalid value for install-macos-utils: '${input}', must be 'auto', 'true' or 'false'.`;
+  }
+  if (process.arch !== "arm64") {
+    // Homebrew does not build bottles for x86_64 macOS any more, so
+    // `brew install` would compile these tools from source, which takes
+    // very long and often fails. Use our own pre-built binaries instead.
+    // https://github.com/r-lib/actions/issues/1129
+    await acquireUtilsMacOSBinary(input === "true");
+    return;
+  }
+
+  process.env.HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK = "true";
   try {
-    process.env.HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK = "true";
-    await exec.exec(
-      "brew",
-	[ "unlink", "pkg-config@0.29.2" ],
-	{ silent: true }
-    );
+    await exec.exec("brew", ["unlink", "pkg-config@0.29.2"], { silent: true });
   } catch (error) {
     // ignore error, in case it is not pre-installed in the future
   }
+  const pkgs = ["qpdf", "pkgconfig", "checkbashisms", "ghostscript"];
   try {
-    process.env.HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK = "true";
-    await exec.exec("brew", [
-      "install",
-      "qpdf",
-      "pkgconfig",
-      "checkbashisms",
-      "ghostscript",
-    ], { silent: true });
+    await exec.exec("brew", ["install", ...pkgs]);
   } catch (error) {
     core.debug(`${error}`);
+    const msg = `Failed to install macOS utils (${pkgs.join(", ")}) with Homebrew: ${error}`;
+    if (input === "true") {
+      throw msg;
+    }
+    core.warning(
+      `${msg}. Continuing without them. ` +
+        "Set `install-macos-utils: false` to skip installing them."
+    );
+    // restore the pre-installed pkg-config, if any
+    try {
+      await exec.exec("brew", ["link", "pkg-config@0.29.2"], { silent: true });
+    } catch (error) {
+      // ignore
+    }
+  }
+}
 
-    throw `Failed to install qpdf: ${error}`;
+// Pre-built x86_64 binaries of qpdf, ghostscript and checkbashisms.
+// Built by https://github.com/r-lib/actions-files/blob/main/macos-utils/build.sh
+const MACOS_UTILS_URL =
+  "https://github.com/r-lib/actions-files/releases/download/v2.0.0/macos-utils-x86_64.tar.gz";
+const MACOS_UTILS_DIR = "/opt/r-lib/macos-utils";
+
+async function acquireUtilsMacOSBinary(required: boolean) {
+  try {
+    const dlpath = await tc.downloadTool(MACOS_UTILS_URL);
+    await exec.exec("sudo", ["mkdir", "-p", MACOS_UTILS_DIR]);
+    await exec.exec("sudo", ["tar", "xzf", dlpath, "-C", MACOS_UTILS_DIR]);
+    core.addPath(path.join(MACOS_UTILS_DIR, "bin"));
+  } catch (error) {
+    core.debug(`${error}`);
+    const msg = `Failed to install macOS utils (qpdf, ghostscript, checkbashisms) from ${MACOS_UTILS_URL}: ${error}`;
+    if (required) {
+      throw msg;
+    }
+    core.warning(
+      `${msg}. Continuing without them. ` +
+        "Set `install-macos-utils: false` to skip installing them."
+    );
   }
 }
 
@@ -335,7 +386,7 @@ async function acquireRUbuntu(version: IRVersion): Promise<string> {
     await io.mv(downloadPath, path.join(tempDirectory, fileName));
   } catch (error) {
     core.debug(`${error}`);
-    throw `Failed to download version ${version}: ${error}`;
+    throw `Failed to download R ${version.version} from ${downloadUrl}: ${error}`;
   }
   core.endGroup();
 
@@ -409,7 +460,7 @@ async function acquireRMacOS(version: IRVersion): Promise<string> {
     await io.mv(downloadPath, path.join(tempDirectory, fileName));
   } catch (error) {
     core.debug(`${error}`);
-    throw `Failed to download version ${version}: ${error}`;
+    throw `Failed to download R ${version.version} from ${downloadUrl}: ${error}`;
   }
 
   //
@@ -474,7 +525,7 @@ async function acquireRWindows(version: IRVersion): Promise<string> {
     await io.mv(downloadPath, path.join(tempDirectory, fileName));
   } catch (error) {
     core.debug(`${error}`);
-    throw `Failed to download version ${version}: ${error}`;
+    throw `Failed to download R ${version.version} from ${version.url}: ${error}`;
   }
 
   //
@@ -501,24 +552,22 @@ async function acquireRWindows(version: IRVersion): Promise<string> {
   return "";
 }
 
-function getRtoolsUrl(version: string): string {
-  if (version == "45" && ARCH == "arm64") {
-    return "https://github.com/r-hub/rtools45/releases/download/latest/rtools45-aarch64.exe";
-  } else if (version == "45") {
-    return "https://github.com/r-hub/rtools45/releases/download/latest/rtools45.exe";
-  } else if (version == "44" && ARCH == "arm64") {
-    return "https://github.com/r-hub/rtools44/releases/download/latest/rtools44-aarch64.exe";
-  } else if (version == "44") {
-    return "https://github.com/r-hub/rtools44/releases/download/latest/rtools44.exe";
-  } else if (version == "43") {
-    return "https://github.com/r-hub/rtools43/releases/download/latest/rtools43.exe";
-  } else if (version == "42") {
-    return "https://github.com/r-hub/rtools42/releases/download/latest/rtools42.exe";
-  } else if (version == "40") {
-    return "https://cran.rstudio.com/bin/windows/Rtools/rtools40-x86_64.exe";
-  } else {
-    return `https://cran.rstudio.com/bin/windows/Rtools/Rtools${version}.exe`;
+async function getRtoolsUrl(version: string): Promise<string> {
+  const arch = ARCH == "arm64" || ARCH == "aarch64" ? "aarch64" : "x86_64";
+  const url = "https://api.r-hub.io/rversions/rtools-versions/" + arch;
+  const versions = await getJSON<IRtoolsVersion[]>(url);
+  if (!versions) {
+    throw new Error(`Failed to query Rtools versions at ${url}.`);
   }
+  const match = versions.find((v) => v.version == version);
+  if (!match) {
+    const available = versions.map((v) => v.version).join(", ");
+    throw new Error(
+      `Unknown Rtools version '${version}' for ${arch}. ` +
+        `Available versions: ${available}.`,
+    );
+  }
+  return match.url;
 }
 
 async function acquireRtools(version: IRVersion) {
@@ -533,7 +582,7 @@ async function acquireRtools(version: IRVersion) {
     downloadUrl = version.rtools_url || "error";
   } else {
     rtoolsVersion = inpver;
-    downloadUrl = getRtoolsUrl(rtoolsVersion);
+    downloadUrl = await getRtoolsUrl(rtoolsVersion);
   }
 
   const versionNumber = parseInt(rtoolsVersion || "error");
@@ -567,7 +616,7 @@ async function acquireRtools(version: IRVersion) {
       await io.mv(downloadPath, path.join(tempDirectory, fileName));
     } catch (error) {
       core.debug(`${error}`);
-      throw `Failed to download version ${version}: ${error}`;
+      throw `Failed to download Rtools from ${downloadUrl}: ${error}`;
     }
 
     try {
